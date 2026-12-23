@@ -1,155 +1,380 @@
-<script>
-// Keep your existing CG-Guide telemetry URL untouched.
-const MQCRM_AUTH_API_URL = 'https://script.google.com/macros/s/AKfycbw72lvFFpOdvjb6aG-8YHuOci_OWn0QRRHMnAbPhylFkvO07zAka_GX40LlO3rVXLV/exec';
-
-window.MQAuth = {
-  async createAgentId(empId, lob, supervisorToken, supervisorId = 'SUPERVISOR') {
-    const cleanId = String(empId || '').trim().toUpperCase();
-    const cleanLob = String(lob || '').trim().toUpperCase();
-    const cleanToken = String(supervisorToken || '').trim();
-    if (!cleanId) throw new Error('Enter Employee ID');
-    if (!cleanToken) throw new Error('Enter Supervisor Token');
-
-    const res = await fetch(MQCRM_AUTH_API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'upsert',
-        token: cleanToken,
-        empId: cleanId,
-        lob: cleanLob,
-        status: 'ACTIVE',
-        createdBy: String(supervisorId || 'SUPERVISOR').trim().toUpperCase()
-      })
-    });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Failed to create ID');
-    return data;
-  },
-
-  parseCsv(csvText) {
-    const lines = String(csvText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    if (!lines.length) return [];
-    const startIdx = lines[0].toLowerCase().includes('emp_id') ? 1 : 0;
-    return lines.slice(startIdx).map(line => {
-      const [empId = '', lob = 'SALES', status = 'ACTIVE'] = line.split(',').map(s => s.trim());
-      return { empId, lob, status };
-    });
-  },
-
-  async uploadCsv(file, supervisorToken, supervisorId = 'SUPERVISOR') {
-    if (!file) throw new Error('Choose a CSV file first');
-    const rows = this.parseCsv(await file.text());
-    if (!rows.length) throw new Error('CSV is empty');
-
-    const res = await fetch(MQCRM_AUTH_API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action: 'bulk_upsert',
-        token: String(supervisorToken || '').trim(),
-        createdBy: String(supervisorId || 'SUPERVISOR').trim().toUpperCase(),
-        rows
-      })
-    });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || 'Bulk upload failed');
-    return data;
-  },
-
-  downloadCsvTemplate() {
-    const csv = 'emp_id,lob,status\nCG1042,SALES,ACTIVE\nCG1043,SERVICE,ACTIVE\nCG1044,SALES,DISABLED\n';
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'agent_registry_template.csv';
-    a.click();
-    URL.revokeObjectURL(url);
-  },
-
-  async loginAgent(empId, lob, password) {
-    const params = new URLSearchParams({
-      action: 'check',
-      empId: String(empId || '').trim().toUpperCase(),
-      lob: String(lob || '').trim().toUpperCase(),
-      password: String(password || '')
-    });
-    const res = await fetch(`${MQCRM_AUTH_API_URL}?${params.toString()}`, { cache: 'no-store' });
-    const data = await res.json();
-
-    if (!data.ok) {
-      if (data.reason === 'NOT_REGISTERED') throw new Error('Ask your supervisor to create ID');
-      if (data.reason === 'INVALID_PASSWORD') throw new Error('Invalid agent password for selected LOB');
-      throw new Error('Unable to verify ID right now');
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mahindra Quiklyz CRM — Agent & Supervisor Portal</title>
+  <style>
+    :root {
+      --bg: #f4f6f9;
+      --card: #ffffff;
+      --text: #16202a;
+      --muted: #5a6875;
+      --primary: #0b57d0;
+      --primary-dark: #0842a0;
+      --border: #d7dfe7;
+      --ok: #137333;
+      --err: #b3261e;
     }
-    return data;
-  }
-};
-</script>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Calibri, "Segoe UI", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 24px 14px;
+    }
+    .wrap {
+      max-width: 820px;
+      margin: 0 auto;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+    }
+    h1, h2, h3 { margin: 0 0 10px; }
+    .sub { color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      font-weight: 700;
+      margin: 10px 0 4px;
+    }
+    input, select, button {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      font-size: 14px;
+      font-family: inherit;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      width: auto;
+      cursor: pointer;
+      background: var(--primary);
+      color: #fff;
+      border: none;
+      font-weight: 700;
+      padding: 9px 14px;
+    }
+    button:hover { background: var(--primary-dark); }
+    button.secondary {
+      background: #eef3fa;
+      color: var(--primary-dark);
+      border: 1px solid #bfd2f2;
+    }
+    .status {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      background: #eef3fa;
+      color: var(--primary-dark);
+      font-weight: 700;
+      min-height: 20px;
+      word-break: break-word;
+    }
+    .status.ok { background: #e6f4ea; color: var(--ok); }
+    .status.err { background: #fce8e6; color: var(--err); }
+    .hidden { display: none; }
+    .pill {
+      display: inline-block;
+      background: #e8f0fe;
+      color: var(--primary-dark);
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-left: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Mahindra Quiklyz CRM <span class="pill">Shared Registry</span></h1>
+      <p class="sub">Centralized Google Sheets authentication via MQ CRM Web App. CG Guide telemetry remains separate.</p>
+      <div id="authStatus" class="status">Ready. Enter a Supervisor Token to sync IDs or sign in as an Agent.</div>
+    </div>
 
-<div style="font-family: Calibri, Arial, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; border: 1px solid #d0d7de; border-radius: 8px;">
-  <h2 style="margin-top: 0;">Mahindra Quiklyz — Agent & Supervisor Portal</h2>
+    <div id="authPanels" class="grid">
+      <!-- Agent Login -->
+      <div class="card">
+        <h2>Agent Login</h2>
+        <p class="sub">Read-only verification against <code>AgentRegistry</code>.</p>
 
-  <h3>Supervisor: Create or Upload Agent IDs</h3>
-  <input id="supToken" type="password" placeholder="Supervisor Token (session only)" style="width:100%; padding:8px; margin-bottom:8px;">
-  <input id="supEmpId" type="text" placeholder="Agent Employee ID" style="width:100%; padding:8px; margin-bottom:8px;">
-  <select id="supLob" style="width:100%; padding:8px; margin-bottom:8px;">
-    <option value="SALES">SALES</option>
-    <option value="SERVICE">SERVICE</option>
-  </select>
-  <button type="button" onclick="onCreateAgent()" style="padding:8px 14px; margin-right:6px;">Create / Sync ID</button>
-  <button type="button" onclick="MQAuth.downloadCsvTemplate()" style="padding:8px 14px;">Download CSV Template</button>
-  <div style="margin-top:10px;">
-    <input id="supCsvFile" type="file" accept=".csv">
-    <button type="button" onclick="onUploadCsv()" style="padding:6px 12px;">Upload CSV</button>
+        <label for="agentEmpId">Employee ID</label>
+        <input id="agentEmpId" type="text" placeholder="e.g. CG1042" autocomplete="username" />
+
+        <label for="agentLob">LOB</label>
+        <select id="agentLob">
+          <option value="SALES">SALES</option>
+          <option value="SERVICE">SERVICE</option>
+        </select>
+
+        <label for="agentPass">Password</label>
+        <input id="agentPass" type="password" placeholder="Enter LOB password" autocomplete="current-password" />
+
+        <div class="btn-row">
+          <button id="btnAgentLogin" type="button" onclick="onAgentLogin()">Agent Login</button>
+        </div>
+      </div>
+
+      <!-- Supervisor Console -->
+      <div class="card">
+        <h2>Supervisor ID Sync</h2>
+        <p class="sub">Create/update single IDs or bulk-upload CSV using Script Properties token.</p>
+
+        <label for="supId">Supervisor ID (optional)</label>
+        <input id="supId" type="text" placeholder="SUPERVISOR" value="SUPERVISOR" />
+
+        <label for="supToken">Supervisor Token (session only)</label>
+        <input id="supToken" type="password" placeholder="Paste SUPERVISOR_TOKEN" autocomplete="off" />
+
+        <label for="supEmpId">Agent Employee ID</label>
+        <input id="supEmpId" type="text" placeholder="e.g. CG1042" />
+
+        <label for="supLob">Agent LOB</label>
+        <select id="supLob">
+          <option value="SALES">SALES</option>
+          <option value="SERVICE">SERVICE</option>
+        </select>
+
+        <div class="btn-row">
+          <button id="btnCreateId" type="button" onclick="onCreateAgent()">Create / Sync ID</button>
+          <button type="button" class="secondary" onclick="MQAuth.downloadCsvTemplate()">Download CSV Template</button>
+        </div>
+
+        <label for="supCsvFile">Bulk CSV Upload (<code>emp_id,lob,status</code>)</label>
+        <input id="supCsvFile" type="file" accept=".csv,text/csv" />
+
+        <div class="btn-row">
+          <button id="btnUploadCsv" type="button" class="secondary" onclick="onUploadCsv()">Upload CSV</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active Session Workspace -->
+    <div id="workspaceCard" class="card hidden">
+      <h2>Active Agent Session</h2>
+      <p id="sessionMeta" class="sub"></p>
+      <div class="btn-row">
+        <button type="button" class="secondary" onclick="onLogout()">Sign Out</button>
+      </div>
+    </div>
   </div>
 
-  <hr style="margin:20px 0;">
+  <script>
+    // Keep your existing CG-Guide telemetry URL untouched.
+    const MQCRM_AUTH_API_URL = 'https://script.google.com/macros/s/AKfycbxGxlEMvU24A0UfTLAxuZoGXMhABhxK_925gXgG_mxMcdu4zqLn5waybxmRxkmSPYGo/exec';
 
-  <h3>Agent Login</h3>
-  <input id="agentEmpId" type="text" placeholder="Employee ID" style="width:100%; padding:8px; margin-bottom:8px;">
-  <select id="agentLob" style="width:100%; padding:8px; margin-bottom:8px;">
-    <option value="SALES">SALES</option>
-    <option value="SERVICE">SERVICE</option>
-  </select>
-  <input id="agentPass" type="password" placeholder="Password" style="width:100%; padding:8px; margin-bottom:8px;">
-  <button type="button" onclick="onAgentLogin()" style="padding:8px 14px;">Agent Login</button>
+    function setStatus(message, type = '') {
+      const el = document.getElementById('authStatus');
+      el.textContent = message;
+      el.className = 'status' + (type ? ' ' + type : '');
+    }
 
-  <div id="authStatus" style="margin-top:14px; font-weight:bold; color:#0b57d0;"></div>
-</div>
+    function setBusy(buttonIds, busy) {
+      buttonIds.forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) btn.disabled = busy;
+      });
+    }
 
-<script>
-async function onCreateAgent() {
-  const el = document.getElementById('authStatus');
-  try {
-    const r = await MQAuth.createAgentId(
-      document.getElementById('supEmpId').value,
-      document.getElementById('supLob').value,
-      document.getElementById('supToken').value
-    );
-    el.textContent = `Synced ${r.empId} (${r.lob}) to Google Sheet.`;
-  } catch (e) { el.textContent = e.message; }
-}
+    async function parseJsonResponse(res) {
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch (_) {
+        throw new Error(`Unexpected server response (${res.status}). Check Web App access = Anyone.`);
+      }
+    }
 
-async function onUploadCsv() {
-  const el = document.getElementById('authStatus');
-  try {
-    const file = document.getElementById('supCsvFile').files[0];
-    const r = await MQAuth.uploadCsv(file, document.getElementById('supToken').value);
-    el.textContent = `Uploaded ${r.count} rows to AgentRegistry.`;
-  } catch (e) { el.textContent = e.message; }
-}
+    window.MQAuth = {
+      async createAgentId(empId, lob, supervisorToken, supervisorId = 'SUPERVISOR') {
+        const cleanId = String(empId || '').trim().toUpperCase();
+        const cleanLob = String(lob || '').trim().toUpperCase();
+        const cleanToken = String(supervisorToken || '').trim();
+        const cleanSup = String(supervisorId || 'SUPERVISOR').trim().toUpperCase();
 
-async function onAgentLogin() {
-  const el = document.getElementById('authStatus');
-  try {
-    const session = await MQAuth.loginAgent(
-      document.getElementById('agentEmpId').value,
-      document.getElementById('agentLob').value,
-      document.getElementById('agentPass').value
-    );
-    el.textContent = `Logged in: ${session.empId} (${session.lob})`;
-  } catch (e) { el.textContent = e.message; }
-}
-</script>
+        if (!cleanId) throw new Error('Enter Employee ID');
+        if (!['SALES', 'SERVICE'].includes(cleanLob)) throw new Error('Select SALES or SERVICE');
+        if (!cleanToken) throw new Error('Enter Supervisor Token');
+
+        const res = await fetch(MQCRM_AUTH_API_URL, {
+          method: 'POST',
+          redirect: 'follow',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'upsert',
+            token: cleanToken,
+            empId: cleanId,
+            lob: cleanLob,
+            status: 'ACTIVE',
+            createdBy: cleanSup
+          })
+        });
+
+        const data = await parseJsonResponse(res);
+        if (!data.ok) throw new Error(data.error || 'Failed to create agent ID');
+        return data;
+      },
+
+      parseCsv(csvText) {
+        const lines = String(csvText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        if (!lines.length) return [];
+        const startIdx = lines[0].toLowerCase().includes('emp_id') ? 1 : 0;
+        return lines.slice(startIdx).map(line => {
+          const [empId = '', lob = 'SALES', status = 'ACTIVE'] = line.split(',').map(s => s.trim());
+          return {
+            empId: empId.toUpperCase(),
+            lob: (lob || 'SALES').toUpperCase(),
+            status: (status || 'ACTIVE').toUpperCase()
+          };
+        }).filter(r => r.empId);
+      },
+
+      async uploadCsv(file, supervisorToken, supervisorId = 'SUPERVISOR') {
+        if (!file) throw new Error('Choose a CSV file first');
+        const cleanToken = String(supervisorToken || '').trim();
+        if (!cleanToken) throw new Error('Enter Supervisor Token');
+
+        const rows = this.parseCsv(await file.text());
+        if (!rows.length) throw new Error('CSV has no valid rows');
+
+        const res = await fetch(MQCRM_AUTH_API_URL, {
+          method: 'POST',
+          redirect: 'follow',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'bulk_upsert',
+            token: cleanToken,
+            createdBy: String(supervisorId || 'SUPERVISOR').trim().toUpperCase(),
+            rows
+          })
+        });
+
+        const data = await parseJsonResponse(res);
+        if (!data.ok) throw new Error(data.error || 'Bulk upload failed');
+        return data;
+      },
+
+      downloadCsvTemplate() {
+        const csv = 'emp_id,lob,status\nCG1042,SALES,ACTIVE\nCG1043,SERVICE,ACTIVE\nCG1044,SALES,DISABLED\n';
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'agent_registry_template.csv';
+        a.click();
+        URL.revokeObjectURL(url);
+      },
+
+      async loginAgent(empId, lob, password) {
+        const cleanId = String(empId || '').trim().toUpperCase();
+        const cleanLob = String(lob || '').trim().toUpperCase();
+        if (!cleanId) throw new Error('Enter Employee ID');
+
+        const params = new URLSearchParams({
+          action: 'check',
+          empId: cleanId,
+          lob: cleanLob,
+          password: String(password || '')
+        });
+
+        const res = await fetch(`${MQCRM_AUTH_API_URL}?${params.toString()}`, {
+          method: 'GET',
+          redirect: 'follow',
+          cache: 'no-store'
+        });
+
+        const data = await parseJsonResponse(res);
+        if (!data.ok) {
+          if (data.reason === 'NOT_REGISTERED') throw new Error('Ask your supervisor to create ID');
+          if (data.reason === 'INVALID_PASSWORD') throw new Error('Invalid agent password for selected LOB');
+          throw new Error(data.error || 'Unable to verify ID right now');
+        }
+        return data;
+      }
+    };
+
+    async function onCreateAgent() {
+      const ids = ['btnCreateId', 'btnUploadCsv'];
+      setBusy(ids, true);
+      try {
+        const r = await MQAuth.createAgentId(
+          document.getElementById('supEmpId').value,
+          document.getElementById('supLob').value,
+          document.getElementById('supToken').value,
+          document.getElementById('supId').value
+        );
+        setStatus(`Synced ${r.empId} (${r.lob}, ${r.status}) to AgentRegistry.`, 'ok');
+      } catch (e) {
+        setStatus(e.message || 'Failed to fetch', 'err');
+      } finally {
+        setBusy(ids, false);
+      }
+    }
+
+    async function onUploadCsv() {
+      const ids = ['btnCreateId', 'btnUploadCsv'];
+      setBusy(ids, true);
+      try {
+        const file = document.getElementById('supCsvFile').files[0];
+        const r = await MQAuth.uploadCsv(
+          file,
+          document.getElementById('supToken').value,
+          document.getElementById('supId').value
+        );
+        setStatus(`Uploaded ${r.count} rows to AgentRegistry.`, 'ok');
+      } catch (e) {
+        setStatus(e.message || 'Failed to fetch', 'err');
+      } finally {
+        setBusy(ids, false);
+      }
+    }
+
+    async function onAgentLogin() {
+      const ids = ['btnAgentLogin'];
+      setBusy(ids, true);
+      try {
+        const session = await MQAuth.loginAgent(
+          document.getElementById('agentEmpId').value,
+          document.getElementById('agentLob').value,
+          document.getElementById('agentPass').value
+        );
+        document.getElementById('authPanels').classList.add('hidden');
+        document.getElementById('workspaceCard').classList.remove('hidden');
+        document.getElementById('sessionMeta').textContent =
+          `Signed in as ${session.empId} · LOB: ${session.lob} · Verified via Google Sheets`;
+        setStatus(`Logged in: ${session.empId} (${session.lob})`, 'ok');
+      } catch (e) {
+        setStatus(e.message || 'Failed to fetch', 'err');
+      } finally {
+        setBusy(ids, false);
+      }
+    }
+
+    function onLogout() {
+      document.getElementById('agentPass').value = '';
+      document.getElementById('workspaceCard').classList.add('hidden');
+      document.getElementById('authPanels').classList.remove('hidden');
+      setStatus('Signed out.');
+    }
+  </script>
+</body>
+</html>
