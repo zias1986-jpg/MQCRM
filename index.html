@@ -73,6 +73,7 @@
       padding: 9px 14px;
     }
     button:hover { background: var(--primary-dark); }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     button.secondary {
       background: #eef3fa;
       color: var(--primary-dark);
@@ -115,10 +116,10 @@
       <!-- Agent Login -->
       <div class="card">
         <h2>Agent Login</h2>
-        <p class="sub">Read-only verification against <code>AgentRegistry</code>.</p>
+        <p class="sub">JSONP verification against <code>AgentRegistry</code>.</p>
 
         <label for="agentEmpId">Employee ID</label>
-        <input id="agentEmpId" type="text" placeholder="e.g. CG1042" autocomplete="username" />
+        <input id="agentEmpId" type="text" placeholder="e.g. OFF143" autocomplete="username" />
 
         <label for="agentLob">LOB</label>
         <select id="agentLob">
@@ -146,7 +147,7 @@
         <input id="supToken" type="password" placeholder="Paste SUPERVISOR_TOKEN" autocomplete="off" />
 
         <label for="supEmpId">Agent Employee ID</label>
-        <input id="supEmpId" type="text" placeholder="e.g. CG1042" />
+        <input id="supEmpId" type="text" placeholder="e.g. OFF143" />
 
         <label for="supLob">Agent LOB</label>
         <select id="supLob">
@@ -195,13 +196,14 @@
       });
     }
 
-    async function parseJsonResponse(res) {
-      const text = await res.text();
-      try {
-        return JSON.parse(text);
-      } catch (_) {
-        throw new Error(`Unexpected server response (${res.status}). Check Web App access = Anyone.`);
-      }
+    async function postNoCors(payload) {
+      await fetch(MQCRM_AUTH_API_URL, {
+        method: 'POST',
+        mode: 'no-cors',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      });
     }
 
     window.MQAuth = {
@@ -215,23 +217,16 @@
         if (!['SALES', 'SERVICE'].includes(cleanLob)) throw new Error('Select SALES or SERVICE');
         if (!cleanToken) throw new Error('Enter Supervisor Token');
 
-        const res = await fetch(MQCRM_AUTH_API_URL, {
-          method: 'POST',
-          redirect: 'follow',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            action: 'upsert',
-            token: cleanToken,
-            empId: cleanId,
-            lob: cleanLob,
-            status: 'ACTIVE',
-            createdBy: cleanSup
-          })
+        await postNoCors({
+          action: 'upsert',
+          token: cleanToken,
+          empId: cleanId,
+          lob: cleanLob,
+          status: 'ACTIVE',
+          createdBy: cleanSup
         });
 
-        const data = await parseJsonResponse(res);
-        if (!data.ok) throw new Error(data.error || 'Failed to create agent ID');
-        return data;
+        return { ok: true, empId: cleanId, lob: cleanLob, status: 'ACTIVE (verify in Sheet)' };
       },
 
       parseCsv(csvText) {
@@ -256,25 +251,18 @@
         const rows = this.parseCsv(await file.text());
         if (!rows.length) throw new Error('CSV has no valid rows');
 
-        const res = await fetch(MQCRM_AUTH_API_URL, {
-          method: 'POST',
-          redirect: 'follow',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            action: 'bulk_upsert',
-            token: cleanToken,
-            createdBy: String(supervisorId || 'SUPERVISOR').trim().toUpperCase(),
-            rows
-          })
+        await postNoCors({
+          action: 'bulk_upsert',
+          token: cleanToken,
+          createdBy: String(supervisorId || 'SUPERVISOR').trim().toUpperCase(),
+          rows
         });
 
-        const data = await parseJsonResponse(res);
-        if (!data.ok) throw new Error(data.error || 'Bulk upload failed');
-        return data;
+        return { ok: true, count: rows.length };
       },
 
       downloadCsvTemplate() {
-        const csv = 'emp_id,lob,status\nCG1042,SALES,ACTIVE\nCG1043,SERVICE,ACTIVE\nCG1044,SALES,DISABLED\n';
+        const csv = 'emp_id,lob,status\nOFF143,SERVICE,ACTIVE\nCG123,SALES,ACTIVE\nCG1044,SALES,DISABLED\n';
         const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -284,31 +272,49 @@
         URL.revokeObjectURL(url);
       },
 
-      async loginAgent(empId, lob, password) {
+      loginAgent(empId, lob, password) {
         const cleanId = String(empId || '').trim().toUpperCase();
         const cleanLob = String(lob || '').trim().toUpperCase();
-        if (!cleanId) throw new Error('Enter Employee ID');
+        if (!cleanId) return Promise.reject(new Error('Enter Employee ID'));
 
-        const params = new URLSearchParams({
-          action: 'check',
-          empId: cleanId,
-          lob: cleanLob,
-          password: String(password || '')
+        return new Promise((resolve, reject) => {
+          const cbName = 'mqAuthCb_' + Date.now() + '_' + Math.floor(Math.random() * 1e6);
+          const script = document.createElement('script');
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error('Login timed out checking AgentRegistry'));
+          }, 12000);
+
+          function cleanup() {
+            clearTimeout(timer);
+            delete window[cbName];
+            if (script.parentNode) script.parentNode.removeChild(script);
+          }
+
+          window[cbName] = (data) => {
+            cleanup();
+            if (!data || !data.ok) {
+              if (data && data.reason === 'NOT_REGISTERED') return reject(new Error('Ask your supervisor to create ID'));
+              if (data && data.reason === 'INVALID_PASSWORD') return reject(new Error('Invalid agent password for selected LOB'));
+              return reject(new Error((data && data.error) || 'Unable to verify ID right now'));
+            }
+            resolve(data);
+          };
+
+          const params = new URLSearchParams({
+            action: 'check',
+            empId: cleanId,
+            lob: cleanLob,
+            password: String(password || ''),
+            callback: cbName
+          });
+          script.src = `${MQCRM_AUTH_API_URL}?${params.toString()}`;
+          script.onerror = () => {
+            cleanup();
+            reject(new Error('Failed to load auth script'));
+          };
+          document.body.appendChild(script);
         });
-
-        const res = await fetch(`${MQCRM_AUTH_API_URL}?${params.toString()}`, {
-          method: 'GET',
-          redirect: 'follow',
-          cache: 'no-store'
-        });
-
-        const data = await parseJsonResponse(res);
-        if (!data.ok) {
-          if (data.reason === 'NOT_REGISTERED') throw new Error('Ask your supervisor to create ID');
-          if (data.reason === 'INVALID_PASSWORD') throw new Error('Invalid agent password for selected LOB');
-          throw new Error(data.error || 'Unable to verify ID right now');
-        }
-        return data;
       }
     };
 
@@ -322,7 +328,7 @@
           document.getElementById('supToken').value,
           document.getElementById('supId').value
         );
-        setStatus(`Synced ${r.empId} (${r.lob}, ${r.status}) to AgentRegistry.`, 'ok');
+        setStatus(`Sent ${r.empId} (${r.lob}) to AgentRegistry. Confirm row in Google Sheet.`, 'ok');
       } catch (e) {
         setStatus(e.message || 'Failed to fetch', 'err');
       } finally {
@@ -340,7 +346,7 @@
           document.getElementById('supToken').value,
           document.getElementById('supId').value
         );
-        setStatus(`Uploaded ${r.count} rows to AgentRegistry.`, 'ok');
+        setStatus(`Sent ${r.count} rows to AgentRegistry. Confirm rows in Google Sheet.`, 'ok');
       } catch (e) {
         setStatus(e.message || 'Failed to fetch', 'err');
       } finally {
